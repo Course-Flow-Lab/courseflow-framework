@@ -77,13 +77,13 @@ async function close() {
 | `GET/POST /api/admin/settings` | 读取或保存 `max_concurrency`、`parallel_study` |
 | `GET /api/admin/tasks` | `owner`、`state` 过滤；`sort: updated / created / oldest / state`，默认最近更新；`offset` 分页，每页 100 项，返回 `total`、`offset`、`limit`、`sort` |
 | `GET /api/admin/tasks/:id` | 任务概况和最近事件，不返回作答正文或凭据 |
-| `DELETE /api/admin/tasks/:id` | 删除任务及其本站输入、队列与事件；执行中的任务先停止，仍在退出的执行器与未核对交卷结果拒绝删除 |
+| `DELETE /api/admin/tasks/:id` | 删除任务及其本站输入、队列与事件；已暂停或停止的任务无需先核对交卷结果，执行中的任务先停止并等待执行器退出 |
 | `POST /api/admin/tasks/:id/:action` | `pause`、`resume`、`stop`、`move` 或 `migrate`。排序提供 `direction`，迁移提供 `to_version` |
 | `GET /api/admin/tasks/:id/logs` | 下载该任务的纯文本日志 |
 | `POST/GET/DELETE /api/admin/captcha-test` | 启动、读取或关闭无账号的官方验证码拖动测试页面 |
 | `POST /api/admin/captcha-test/input` | 向测试页面转发 `click`、`drag` 或实时 `press`/`move`/`release` 指针操作 |
 
-管理任务操作记录操作者；删除记录保留在审计日志，独立写入凭证和交卷锁不随任务清除。删除只作用于本站，不删除平台进度或作答。排序在分页前完成，同值按创建时间和任务标识稳定排列，队列上移下移仍只控制所属用户的执行顺序。管理员上限和并行许可存于现有 `site_settings`，无需数据库结构或模块协议迁移。默认值保留原有 1–8 项个人并发设置；调度器对停用账号拒绝创建和继续任务。
+管理任务操作记录操作者；删除记录保留在审计日志，独立写入凭证和交卷锁（含待确认或未知状态）原样保留，不随任务清除，防止删除记录绕过重复写入保护。删除只作用于本站，不删除平台进度或作答。排序在分页前完成，同值按创建时间和任务标识稳定排列，队列上移下移仍只控制所属用户的执行顺序。管理员上限和并行许可存于现有 `site_settings`，无需数据库结构或模块协议迁移。默认值保留原有 1–8 项个人并发设置；调度器对停用账号拒绝创建和继续任务。
 
 ## 模块升级后的任务迁移
 

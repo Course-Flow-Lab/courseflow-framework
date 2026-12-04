@@ -49,7 +49,37 @@ test('管理员删除任务及其本站记录，保留独立写入凭证并隔�
   assert.match(await runtime.logs.export('audit', nowSeconds() - 60, nowSeconds() + 60), /删除站点任务/);
 });
 
-test('删除不越过正在执行的请求或未核对交卷，排队任务可直接移除', async t => {
+test('管理员可删除带有未核对交卷的暂停、停止及其他未执行任务，并保留写入保护', async t => {
+  const { runtime } = await boot(); t.after(() => runtime.close());
+  const admin = await setupAdmin(runtime);
+  const member = await createUser(runtime.db, 'unresolved-delete-member', 'synthetic-unresolved-delete-password', 'user', nowSeconds());
+  for (const state of ['paused', 'cancelled', 'failed', 'completed', 'queued']) {
+    const id = `unresolved-delete-${state}`;
+    runtime.db.run("INSERT INTO tasks(id,owner,platform,operation,state,course_id,recruit_id,created_at,updated_at) VALUES(?1,?2,'sim','answer',?3,'course','class',?4,?4)", id, member.id, state, nowSeconds());
+    runtime.db.run('INSERT INTO task_events(task_id,kind,detail,created_at) VALUES(?1,\'info\',\'合成待核对记录\',?2)', id, nowSeconds());
+    runtime.db.run('INSERT INTO task_inputs VALUES(?1,?2)', id, new Uint8Array(runtime.vault.sealJson(member.id, `job/${id}/input`, {})));
+    runtime.db.run('INSERT INTO task_order VALUES(?1,1)', id);
+    for (const lockState of ['pending', 'unknown', 'confirmed']) {
+      runtime.db.run('INSERT INTO operation_locks VALUES(?1,?2,\'sim\',?3,?4,?5,?6)', `${id}-${lockState}`, member.id, id, lockState, nowSeconds(), `synthetic-resource-${state}-${lockState}`);
+    }
+    runtime.db.run("INSERT INTO write_ledger VALUES(?1,'sim',?2,'submit','POST','https://synthetic.invalid/submit','unknown',?3)", id, member.id, nowSeconds());
+    const locks = runtime.db.all('SELECT * FROM operation_locks WHERE task_id=?1 ORDER BY id', id);
+    const ledger = runtime.db.get('SELECT * FROM write_ledger WHERE id=?1', id);
+    const url = '/api/admin/tasks/' + encodeURIComponent(id);
+    const removed = await call(runtime, { method: 'DELETE', url, session: admin });
+    assert.equal(removed.status, 200, `${state}: ${JSON.stringify(removed.body)}`);
+    assert.deepEqual(removed.body, { deleted: true, id });
+    for (const [table, column] of [['tasks', 'id'], ['task_events', 'task_id'], ['task_inputs', 'task_id'], ['task_order', 'task_id']]) {
+      assert.equal(runtime.db.get<{ n: number }>(`SELECT count(*) AS n FROM ${table} WHERE ${column}=?1`, id)!.n, 0);
+    }
+    assert.deepEqual(runtime.db.all('SELECT * FROM operation_locks WHERE task_id=?1 ORDER BY id', id), locks);
+    assert.deepEqual(runtime.db.get('SELECT * FROM write_ledger WHERE id=?1', id), ledger);
+    assert.equal((await call(runtime, { url, session: admin })).status, 404);
+    assert.equal((await call(runtime, { method: 'DELETE', url, session: admin })).status, 404);
+  }
+});
+
+test('删除不越过正在执行或尚未停止的请求，排队任务可直接移除', async t => {
   const { runtime } = await boot();
   const gate = Promise.withResolvers<any>(), entered = Promise.withResolvers<void>();
   t.after(async () => { gate.resolve({ status: 'completed' }); await runtime.close(); });
@@ -66,14 +96,12 @@ test('删除不越过正在执行的请求或未核对交卷，排队任务可�
   assert.equal((await remove(running.id)).status, 409);
   const queued = runtime.jobs.create(owner, { platform: 'sim', course, unit_ids: ['1001-u2'], operation: 'study' });
   assert.equal((await remove(queued.id)).status, 200);
+  runtime.jobs.pause(owner, running.id);
+  assert.equal((await remove(running.id)).body.error.code, 'task_stopping');
   runtime.jobs.stop(owner, running.id);
   assert.equal((await remove(running.id)).body.error.code, 'task_stopping');
   gate.resolve({ status: 'completed' }); await new Promise(resolve => setImmediate(resolve));
   assert.equal((await remove(running.id)).status, 200);
-  runtime.db.run("INSERT INTO tasks(id,owner,platform,operation,state,course_id,recruit_id,created_at,updated_at) VALUES('unknown-delete',?1,'sim','answer','paused','course','class',?2,?2)", owner, nowSeconds());
-  runtime.db.run("INSERT INTO operation_locks VALUES('unknown-delete',?1,'sim','unknown-delete','unknown',?2,'unknown-resource')", owner, nowSeconds());
-  assert.equal((await remove('unknown-delete')).body.error.code, 'submission_unknown');
-  assert.ok(runtime.db.get("SELECT 1 FROM tasks WHERE id='unknown-delete'"));
 });
 
 test('管理接口隔离成员权限、CSRF、用户密码和管理员身份', async t => {
