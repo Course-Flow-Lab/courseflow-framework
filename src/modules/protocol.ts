@@ -1,6 +1,8 @@
 import { badRequest } from '../core/errors.ts';
 
 export const MODULE_API = 1;
+// Module API v1 convention: this in_progress detail signals a manual CAPTCHA handoff.
+export const MANUAL_CAPTCHA_DETAIL_PREFIX = '等待人工完成验证码';
 const configuredTimeout = Number(process.env.CF_CALL_TIMEOUT_MS);
 export const CALL_TIMEOUT_MS = Number.isSafeInteger(configuredTimeout) && configuredTimeout > 0 && configuredTimeout <= 2_147_483_647 ? configuredTimeout : 30_000;
 export const DESCRIBE_TIMEOUT_MS = 5_000;

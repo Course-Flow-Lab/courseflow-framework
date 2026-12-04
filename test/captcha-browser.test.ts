@@ -24,7 +24,9 @@ test('captcha browser exposes a popup screenshot and forwards manual pointer inp
     document.body.appendChild(popup);
     return true;
   })()`);
-  assert.equal(browser.hasCaptcha(entry.owner, entry.job!.id), true);
+  assert.equal(browser.hasCaptcha(entry.owner, entry.job!.id, 1), true);
+  assert.equal(browser.hasCaptcha(entry.owner, entry.job!.id, 2), false);
+  assert.equal(browser.hasCaptcha('another-owner', entry.job!.id, 1), false);
   const view = await browser.captchaView(entry.owner, entry.job!.id);
   assert.equal(view.state, 'ready');
   assert.match(String(view.image), /^iVBOR/);

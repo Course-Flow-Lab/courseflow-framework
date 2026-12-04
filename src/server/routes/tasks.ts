@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../context.ts';
 import { notFound } from '../../core/errors.ts';
 import { taskPlatformOwner } from '../../core/platform-accounts.ts';
+import { MANUAL_CAPTCHA_DETAIL_PREFIX } from '../../modules/protocol.ts';
 
 export function registerTasksRoutes(app: FastifyInstance, context: ServerContext): void {
   const { jobs, browser, logs } = context;
@@ -14,7 +15,7 @@ export function registerTasksRoutes(app: FastifyInstance, context: ServerContext
     const scope = taskScope(task, owner);
     return {
       ...task,
-      manual_captcha: task.detail.includes('等待人工完成验证码') && browser.hasCaptcha(scope, task.id),
+      manual_captcha: task.detail.includes(MANUAL_CAPTCHA_DETAIL_PREFIX) && browser.hasCaptcha(scope, task.id),
     };
   };
   app.get('/api/tasks', async (request) => {

@@ -120,14 +120,15 @@ export class BrowserService {
     page.touched = Date.now();
     return page;
   }
-  private captchaPage(owner: string, jobId: string): Page | undefined {
+  private captchaPage(owner: string, jobId: string, generation?: number): Page | undefined {
     for (const page of this.pages.values()) {
-      if (page.captcha && page.owner === owner && page.jobId === jobId) return page;
+      if (page.captcha && page.owner === owner && page.jobId === jobId &&
+          (generation === undefined || page.generation === generation)) return page;
     }
     return undefined;
   }
-  hasCaptcha(owner: string, jobId: string): boolean {
-    return this.captchaPage(owner, jobId) !== undefined;
+  hasCaptcha(owner: string, jobId: string, generation?: number): boolean {
+    return this.captchaPage(owner, jobId, generation) !== undefined;
   }
   /** Admin-only lab page: the official widget without a task or platform account. */
   async openTestCaptcha(owner: string): Promise<{ page: string; manual: boolean }> {

@@ -561,6 +561,9 @@ export class ModuleManager {
     if (method === 'catalog.papers') return this.catalog(platform, method, { ...params, session }, 'papers');
     return this.call(platform, method, { ...params, session });
   }
+  hasJobCaptcha(owner: string, job: JobScope): boolean {
+    return this.browser?.hasCaptcha(owner, job.id, job.generation) ?? false;
+  }
   cancelJob(id: string): void {
     this.jobSignals.get(id)?.abort(); this.jobSignals.delete(id); this.sessions.cancelJob(id);
     void this.browser?.cancelJob(id);

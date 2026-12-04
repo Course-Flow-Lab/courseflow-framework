@@ -214,6 +214,70 @@ test('a task reports partial progress before its current unit completes', async 
   gate.resolve({ status: 'completed' });
 });
 
+for (const scenario of [
+  { name: 'manual CAPTCHA can finish near the end of its five-minute window', hasPage: true, ticks: 598, calls: 599, completes: true },
+  { name: 'a stuck manual CAPTCHA is still bounded by a separate timeout', hasPage: true, ticks: 620, calls: 621, completes: false },
+  { name: 'without a live CAPTCHA page the ordinary step cap still pauses and exports a reason', hasPage: false, ticks: 400, calls: 400, completes: false },
+]) {
+  test(scenario.name, { timeout: 30_000 }, async (t) => {
+    const { runtime, dir } = await boot();
+    const entered = Promise.withResolvers<void>();
+    const start = Promise.withResolvers<void>();
+    t.after(async () => {
+      start.resolve(); t.mock.reset();
+      try { await runtime.close(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+    const session = await setupAdmin(runtime);
+    await connect(runtime, session);
+    let calls = 0;
+    let elapsed = 0;
+    let scope: [string, string, number] | undefined;
+    t.mock.method(runtime.browser, 'hasCaptcha', (owner: string, id: string, generation?: number) =>
+      scenario.hasPage && owner === scope?.[0] && id === scope?.[1] && (generation === undefined || generation === scope?.[2]));
+    runtime.manager.studyStep = async (owner, _platform, _course, _unit, _checkpoint, _options, job) => {
+      if (++calls === 1) {
+        assert.ok(job);
+        scope = [owner, job.id, job.generation];
+        entered.resolve();
+        await start.promise;
+      }
+      if (scenario.completes && calls === scenario.calls) return { status: 'completed' };
+      return { status: 'in_progress', detail: '等待人工完成验证码，请在网页中操作', wait_ms: 500,
+        checkpoint: { polls: calls, page: 'synthetic-checkpoint-page' }, progress: { watched_seconds: 12 } };
+    };
+    const created = await call(runtime, { method: 'POST', url: '/api/platforms/sim/courses/1001/9001/study', session, body: { unit_ids: ['1001-u1'] } });
+    assert.equal(created.status, 200);
+    const id = created.body.task.id;
+    await entered.promise;
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.mock.method(performance, 'now', () => elapsed);
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    start.resolve();
+    await flush();
+    for (let i = 0; i < scenario.ticks; i++) {
+      elapsed += 500;
+      t.mock.timers.tick(500);
+      await flush();
+    }
+    const row = runtime.db.get<TaskRow>('SELECT * FROM tasks WHERE id=?1', id)!;
+    assert.equal(row.state, scenario.completes ? 'completed' : 'paused', row.detail);
+    assert.equal(calls, scenario.calls);
+    const events = runtime.jobs.events(row.owner, id);
+    assert.equal(events.filter(e => e.kind === 'captcha_wait').length, scenario.hasPage ? 1 : 0);
+    if (!scenario.completes) {
+      assert.deepEqual(runtime.vault.openJson(row.owner, `job/${id}`, Buffer.from(row.checkpoint!)), {
+        completed: [], positions: { '1001-u1': { polls: calls, page: 'synthetic-checkpoint-page' } },
+      });
+    }
+    const exported = await runtime.app.inject({ url: `/api/tasks/${id}/logs`, headers: { cookie: `cf_session=${session.token}` } });
+    assert.equal(exported.statusCode, 200);
+    assert.doesNotMatch(exported.body, /synthetic-checkpoint-page/);
+    if (scenario.hasPage) assert.match(exported.body, /CAPTCHA_WAIT .*等待人工完成验证码/);
+    if (!scenario.completes) assert.match(exported.body, scenario.hasPage
+      ? /PAUSED .*等待人工验证码超时.*310 秒/ : /PAUSED .*单元步数过多.*400 步.*in_progress.*12 秒/);
+  });
+}
+
 test('restart pauses orphaned tasks while module CLI runtimes leave them alone', async (t) => {
   const { runtime, dir } = await boot();
   const session = await setupAdmin(runtime);

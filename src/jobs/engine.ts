@@ -2,7 +2,7 @@ import type { Db } from '../core/db.ts';
 import type { Vault } from '../core/vault.ts';
 import type { ModuleManager, ModuleRow } from '../modules/manager.ts';
 import type { Course, Manifest, Paper, Unit, Question } from '../modules/protocol.ts';
-import { deferredChapterId } from '../modules/protocol.ts';
+import { deferredChapterId, MANUAL_CAPTCHA_DETAIL_PREFIX } from '../modules/protocol.ts';
 import { nowSeconds, randomId, sleep } from '../core/domain.ts';
 import { badRequest, conflict, forbidden, notFound } from '../core/errors.ts';
 import { effectiveTaskPolicy } from '../core/task-policy.ts';
@@ -60,6 +60,10 @@ export type JobInput = { options: Record<string, unknown>; account: string; conn
 const MAX_UNITS = 200;
 const MAX_CX_STUDY_UNITS = 20_000;
 const STEP_CAP = 400;
+// Let the module report its own five-minute manual timeout first. The host still
+// bounds a continuous wait, even if a module reopens a rejected challenge.
+const MANUAL_CAPTCHA_WAIT_LIMIT_MS = 310_000;
+const MANUAL_CAPTCHA_MIN_POLL_MS = 500;
 const MODULE_VERSION_CHANGED = '平台模块版本已变化，请在任务详情中核对迁移状态';
 type TaskModule = Pick<ModuleRow, 'version' | 'enabled' | 'manifest'>;
 
@@ -583,6 +587,14 @@ export class JobEngine {
     );
   }
 
+  private pauseStudyGuard(taskId: string, unit: Unit, detail: string, diagnostic: string): void {
+    this.db.transaction(() => {
+      this.update(taskId, { state: 'paused', detail });
+      this.event(taskId, 'paused', `${detail}（${unit.name}；${diagnostic}）`);
+    });
+    this.log('warn', `任务 ${taskId}：${detail}（${diagnostic}）`);
+  }
+
   private update(id: string, fields: Partial<Pick<TaskRow, 'state' | 'progress' | 'detail' | 'checkpoint' | 'units'>>): void {
     const sets: string[] = [];
     const values: Array<string | number | null | Uint8Array> = [];
@@ -838,7 +850,11 @@ export class JobEngine {
           detail: `正在学习：${unit.name}`,
           progress: deferredStudy ? Math.min(99, Math.round(completed / total * 100)) : Math.max(current.progress ?? 0, Math.round(completed / total * 100)),
         });
+        const job = { id: taskId, generation };
         let steps = 0;
+        let captchaWaitSince: number | undefined;
+        let lastStatus = '';
+        let lastWatchedSeconds: number | undefined;
         while (steps < STEP_CAP) {
           if (controller.signal.aborted) return;
           if (!this.stillRunning(taskId, generation)) return;
@@ -847,7 +863,6 @@ export class JobEngine {
             this.event(taskId, 'paused', '夜间暂停');
             return;
           }
-          steps += 1;
           const outcome = await this.manager.studyStep(
             sessionOwner,
             current.platform,
@@ -855,13 +870,32 @@ export class JobEngine {
             unit,
             checkpoint.positions[unit.id] ?? null,
             { ...input.options, operation: current.operation, max_speed: input.options.speedup ? platform.platform.max_speed ?? 1 : 1, execution_id: `${taskId}/${generation}`, interaction_answers: checkpoint.interactions?.[unit.id] ?? {} },
-            { id: taskId, generation },
+            job,
           );
           // An in-flight step may settle after pause/stop. Its old generation cannot publish
           // progress, checkpoints or completion into the new task state.
           if (controller.signal.aborted || !this.stillRunning(taskId, generation)) return;
           const status = String(outcome.status ?? '');
           if (outcome.checkpoint !== undefined) { checkpoint.positions[unit.id] = outcome.checkpoint; this.saveCheckpoint(taskId, current.owner, checkpoint); }
+          lastStatus = status;
+          const waitingForCaptcha = status === 'in_progress' && typeof outcome.detail === 'string' &&
+            outcome.detail.startsWith(MANUAL_CAPTCHA_DETAIL_PREFIX) && this.manager.hasJobCaptcha(sessionOwner, job);
+          if (waitingForCaptcha) {
+            // Polling a live, task-scoped CAPTCHA is not a study step.
+            const now = performance.now();
+            if (captchaWaitSince === undefined) {
+              captchaWaitSince = now;
+              this.event(taskId, 'captcha_wait', `${unit.name}：等待人工完成验证码，请在任务详情中操作`);
+            }
+            if (now - captchaWaitSince >= MANUAL_CAPTCHA_WAIT_LIMIT_MS) {
+              this.pauseStudyGuard(taskId, unit, '等待人工验证码超时，已暂停；请继续任务后重新验证',
+                `已等待 ${Math.floor((now - captchaWaitSince) / 1000)} 秒`);
+              return;
+            }
+          } else {
+            steps += 1;
+            captchaWaitSince = undefined;
+          }
           if (status === 'needs_ai' && Array.isArray(outcome.questions)) {
             const questions = outcome.questions as Question[];
             const answers = checkpoint.interactions?.[unit.id] ?? {};
@@ -903,9 +937,9 @@ export class JobEngine {
           if (status === 'in_progress') {
             checkpoint.positions[unit.id] = outcome.checkpoint ?? checkpoint.positions[unit.id] ?? null;
             this.saveCheckpoint(taskId, current.owner, checkpoint);
-            const seconds = Number(
-              (outcome.progress as { watched_seconds?: number } | undefined)?.watched_seconds ?? 0,
-            );
+            const watched = (outcome.progress as { watched_seconds?: number } | undefined)?.watched_seconds;
+            const seconds = Number(watched ?? 0);
+            if (watched != null && Number.isFinite(seconds)) lastWatchedSeconds = seconds;
             const duration = Number(unit.duration_seconds ?? 0);
             const fraction = duration > 0 && Number.isFinite(seconds)
               ? Math.max(0, Math.min(1, seconds / duration)) : 0;
@@ -915,7 +949,7 @@ export class JobEngine {
                 Math.min(99, Math.round(((completed + fraction) / total) * 100))),
             });
             const wait = Math.min(Number(outcome.wait_ms ?? 1000) || 1000, 60_000);
-            await sleep(wait, controller.signal);
+            await sleep(waitingForCaptcha ? Math.max(MANUAL_CAPTCHA_MIN_POLL_MS, wait) : wait, controller.signal);
             continue;
           }
           if (status === 'completed') {
@@ -942,7 +976,9 @@ export class JobEngine {
           throw conflict('module_protocol_error', `模块返回了未知状态：${status}`);
         }
         if (!done.has(unit.id) && steps >= STEP_CAP) {
-          this.update(taskId, { state: 'paused', detail: '单元步数过多，已暂停等待人工检查' });
+          const position = lastWatchedSeconds === undefined ? '' : `，最近报告进度 ${lastWatchedSeconds} 秒`;
+          this.pauseStudyGuard(taskId, unit, '单元步数过多，已暂停等待人工检查',
+            `${steps} 步，最后步骤状态 ${lastStatus}${position}`);
           return;
         }
       }
